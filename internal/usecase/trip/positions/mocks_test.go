@@ -111,18 +111,18 @@ func (mr *MockPositionRepositoryMockRecorder) Add(arg0, arg1 any) *gomock.Call {
 }
 
 // List mocks base method.
-func (m *MockPositionRepository) List(arg0 context.Context, arg1 uuid.UUID) ([]trip.Position, error) {
+func (m *MockPositionRepository) List(arg0 context.Context, arg1 uuid.UUID, arg2 trip.PositionFilter) ([]trip.Position, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "List", arg0, arg1)
+	ret := m.ctrl.Call(m, "List", arg0, arg1, arg2)
 	ret0, _ := ret[0].([]trip.Position)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // List indicates an expected call of List.
-func (mr *MockPositionRepositoryMockRecorder) List(arg0, arg1 any) *gomock.Call {
+func (mr *MockPositionRepositoryMockRecorder) List(arg0, arg1, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockPositionRepository)(nil).List), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockPositionRepository)(nil).List), arg0, arg1, arg2)
 }
 
 // MockTxManager is a mock of txManager interface.

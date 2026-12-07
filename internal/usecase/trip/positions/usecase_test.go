@@ -126,9 +126,9 @@ func TestListPositions(t *testing.T) {
 		ctx := t.Context()
 		exists := f.trips.EXPECT().CheckExists(ctx, id).Return(tripErr)
 		if tripErr == nil {
-			gomock.InOrder(exists, f.points.EXPECT().List(ctx, id).Return(nil, nil))
+			gomock.InOrder(exists, f.points.EXPECT().List(ctx, id, trip.PositionFilter{}).Return(nil, nil))
 		}
-		got, err := f.uc.List(ctx, id)
+		got, err := f.uc.List(ctx, id, trip.PositionFilter{})
 		if !errors.Is(err, tripErr) || len(got) != 0 {
 			t.Fatalf("list = %+v, %v; want no points, %v", got, err, tripErr)
 		}

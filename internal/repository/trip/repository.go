@@ -150,7 +150,7 @@ func scanTrip(row pgx.Row) (domain.Trip, error) {
 		t.FinishedAt = &finished
 	}
 	if t.LastPositionAt != nil {
-		recorded := t.LastPositionAt.UTC()
+		recorded := domain.NormalizePositionTime(*t.LastPositionAt)
 		t.LastPositionAt = &recorded
 	}
 	return t, nil

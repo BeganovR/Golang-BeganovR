@@ -44,7 +44,7 @@ func (h *Handler) Save(w http.ResponseWriter, r *http.Request, id api.TripId) {
 func (h *Handler) List(w http.ResponseWriter, r *http.Request, id api.TripId) {
 	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
 	defer cancel()
-	positions, err := h.usecase.List(ctx, id)
+	positions, err := h.usecase.List(ctx, id, trip.PositionFilter{})
 	if err != nil {
 		response.Error(w, r, err)
 		return

@@ -122,18 +122,18 @@ func (m *MockPositionUsecase) EXPECT() *MockPositionUsecaseMockRecorder {
 }
 
 // List mocks base method.
-func (m *MockPositionUsecase) List(ctx context.Context, id uuid.UUID) ([]trip.Position, error) {
+func (m *MockPositionUsecase) List(ctx context.Context, id uuid.UUID, filter trip.PositionFilter) ([]trip.Position, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "List", ctx, id)
+	ret := m.ctrl.Call(m, "List", ctx, id, filter)
 	ret0, _ := ret[0].([]trip.Position)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // List indicates an expected call of List.
-func (mr *MockPositionUsecaseMockRecorder) List(ctx, id any) *gomock.Call {
+func (mr *MockPositionUsecaseMockRecorder) List(ctx, id, filter any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockPositionUsecase)(nil).List), ctx, id)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockPositionUsecase)(nil).List), ctx, id, filter)
 }
 
 // Save mocks base method.
