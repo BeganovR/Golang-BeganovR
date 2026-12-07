@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -11,6 +12,7 @@ import (
 
 type Config struct {
 	HTTPAddr        string        `env:"HTTP_ADDR,required,notEmpty"`
+	GRPCAddr        string        `env:"GRPC_ADDR,notEmpty" envDefault:":9091"`
 	LogLevel        slog.Level    `env:"LOG_LEVEL,required,notEmpty"`
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT,required,notEmpty"`
 
@@ -27,8 +29,17 @@ type Config struct {
 	PositionWorkers       int           `env:"POSITION_WORKERS" envDefault:"4"`
 	PositionQueueSize     int           `env:"POSITION_QUEUE_SIZE" envDefault:"100"`
 	PositionScanBatchSize int           `env:"POSITION_SCAN_BATCH_SIZE" envDefault:"100"`
-	PushHTTPURL           string        `env:"PUSH_HTTP_URL,required,notEmpty"`
+	PushGRPCAddr          string        `env:"PUSH_GRPC_ADDR,required,notEmpty"`
 	PushRequestTimeout    time.Duration `env:"PUSH_REQUEST_TIMEOUT" envDefault:"1s"`
+
+	BrokerBrokers          []string      `env:"BROKER_BROKERS,required,notEmpty"`
+	BrokerTimeout          time.Duration `env:"BROKER_TIMEOUT" envDefault:"3s"`
+	BrokerDLQMaxBatchBytes int32         `env:"BROKER_DLQ_MAX_BATCH_BYTES" envDefault:"1052672"`
+	EventQueueSize         int           `env:"EVENT_QUEUE_SIZE" envDefault:"64"`
+	TripEventsTopic        string        `env:"TRIP_EVENTS_TOPIC,notEmpty" envDefault:"trip.events.v1"`
+	TripCommandsTopic      string        `env:"TRIP_COMMANDS_TOPIC,notEmpty" envDefault:"trip.commands.v1"`
+	TripCommandsDLQTopic   string        `env:"TRIP_COMMANDS_DLQ_TOPIC,notEmpty" envDefault:"trip.commands.v1.dlq"`
+	ConsumerGroup          string        `env:"CONSUMER_GROUP,notEmpty" envDefault:"trip-service"`
 
 	DatabaseURL             string        `env:"DATABASE_URL,required,notEmpty"`
 	DatabaseMaxConns        int32         `env:"DATABASE_MAX_CONNS,required,notEmpty"`
@@ -42,6 +53,9 @@ func Load() (Config, error) {
 	cfg, err := env.ParseAs[Config]()
 	if err != nil {
 		return Config{}, err
+	}
+	for i, broker := range cfg.BrokerBrokers {
+		cfg.BrokerBrokers[i] = strings.TrimSpace(broker)
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, fmt.Errorf("invalid config: %w", err)
@@ -64,12 +78,26 @@ func (c Config) validate() error {
 		{"POSITION_CHECK_INTERVAL", c.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", c.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", c.PushRequestTimeout},
+		{"BROKER_TIMEOUT", c.BrokerTimeout},
 		{"DATABASE_MAX_CONN_LIFETIME", c.DatabaseMaxConnLifetime},
 		{"DATABASE_CONNECT_TIMEOUT", c.DatabaseConnectTimeout},
 		{"DATABASE_QUERY_TIMEOUT", c.DatabaseQueryTimeout},
 	}
 
 	var errs []error
+	for _, broker := range c.BrokerBrokers {
+		if broker == "" {
+			errs = append(errs, errors.New("BROKER_BROKERS contains an empty address"))
+			break
+		}
+	}
+	if c.TripEventsTopic == c.TripCommandsTopic || c.TripEventsTopic == c.TripCommandsDLQTopic ||
+		c.TripCommandsTopic == c.TripCommandsDLQTopic {
+		errs = append(errs, errors.New("event, command, and DLQ topics must be distinct"))
+	}
+	if c.BrokerDLQMaxBatchBytes < 512 || c.BrokerDLQMaxBatchBytes > 1<<30 {
+		errs = append(errs, errors.New("BROKER_DLQ_MAX_BATCH_BYTES must be between 512 and 1073741824"))
+	}
 	for _, d := range durations {
 		if d.value <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be positive, got %s", d.name, d.value))
@@ -88,6 +116,7 @@ func (c Config) validate() error {
 		{"POSITION_WORKERS", c.PositionWorkers},
 		{"POSITION_QUEUE_SIZE", c.PositionQueueSize},
 		{"POSITION_SCAN_BATCH_SIZE", c.PositionScanBatchSize},
+		{"EVENT_QUEUE_SIZE", c.EventQueueSize},
 	} {
 		if size.value < 1 {
 			errs = append(errs, fmt.Errorf("%s must be at least 1, got %d", size.name, size.value))

@@ -48,11 +48,11 @@ func (u *Usecase) Save(ctx context.Context, p trip.Position) (trip.Position, err
 	return saved, nil
 }
 
-func (u *Usecase) List(ctx context.Context, id uuid.UUID) ([]trip.Position, error) {
+func (u *Usecase) List(ctx context.Context, id uuid.UUID, filter trip.PositionFilter) ([]trip.Position, error) {
 	if err := u.trips.CheckExists(ctx, id); err != nil {
 		return nil, fmt.Errorf("get trip for route: %w", err)
 	}
-	positions, err := u.positions.List(ctx, id)
+	positions, err := u.positions.List(ctx, id, filter)
 	if err != nil {
 		return nil, fmt.Errorf("get trip route: %w", err)
 	}

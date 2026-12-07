@@ -50,8 +50,9 @@ func TestPositionRecordedAtUTCYear(t *testing.T) {
 		input   string
 		wantErr bool
 	}{
-		{input: "0000-01-01T00:00:00Z"},
+		{input: "0000-01-01T00:00:00Z", wantErr: true},
 		{input: "0000-01-01T00:00:00+01:00", wantErr: true},
+		{input: "0001-01-01T00:00:00+01:00", wantErr: true},
 		{input: "0001-01-01T00:00:00Z"},
 		{input: "9999-12-31T23:59:59Z"},
 		{input: "9999-12-31T23:59:59-00:01", wantErr: true},

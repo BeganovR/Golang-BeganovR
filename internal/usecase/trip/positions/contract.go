@@ -18,7 +18,7 @@ type tripRepository interface {
 
 type positionRepository interface {
 	Add(context.Context, trip.Position) (trip.Position, error)
-	List(context.Context, uuid.UUID) ([]trip.Position, error)
+	List(context.Context, uuid.UUID, trip.PositionFilter) ([]trip.Position, error)
 }
 
 type txManager interface {
