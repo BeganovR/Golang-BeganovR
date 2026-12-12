@@ -5,9 +5,7 @@ import (
 	"net"
 	"sync"
 
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 
 	tripv1 "github.com/BeganovR/Golang-BeganovR/internal/generated/trip/v1"
 )
@@ -103,12 +101,8 @@ func (c *WatchConnections) TagRPC(ctx context.Context, info *stats.RPCTagInfo) c
 }
 
 func (c *WatchConnections) HandleRPC(ctx context.Context, event stats.RPCStats) {
-	end, ok := event.(*stats.End)
+	_, ok := event.(*stats.End)
 	if !ok {
-		return
-	}
-	if conn, ok := ctx.Value(watchRPCKey{}).(*watchConn); ok && status.Code(end.Error) == codes.ResourceExhausted {
-		_ = conn.Close()
 		return
 	}
 	conn, _ := ctx.Value(otherRPCKey{}).(*watchConn)

@@ -53,7 +53,7 @@ func TestGracefulStopWithBlockedWatchTransport(t *testing.T) {
 	testBlockedWatchTransport(t, false)
 }
 
-func TestOverflowClosesBlockedWatchTransport(t *testing.T) {
+func TestOverflowPreservesOtherRPCs(t *testing.T) {
 	testBlockedWatchTransport(t, true)
 }
 
@@ -102,10 +102,28 @@ func testBlockedWatchTransport(t *testing.T, overflow bool) {
 		if _, err := stream.Header(); err != nil {
 			t.Fatal(err)
 		}
-		state := conn.GetState()
+		unary := make(chan error, 1)
+		go func() {
+			_, err := client.GetTrip(ctx, &tripv1.GetTripRequest{})
+			unary <- err
+		}()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 		close(release)
-		if !conn.WaitForStateChange(ctx, state) {
-			t.Fatal("buffered stream survived until the client deadline")
+		for {
+			_, err := stream.Recv()
+			if err != nil {
+				if status.Code(err) != codes.ResourceExhausted {
+					t.Fatalf("watch: %v", err)
+				}
+				break
+			}
+		}
+		if err := <-unary; err != nil {
+			t.Fatalf("in-flight unary RPC: %v", err)
 		}
 		return
 	}

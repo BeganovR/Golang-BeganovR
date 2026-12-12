@@ -52,7 +52,7 @@ func New(cfg Config, handler commandHandler, logger *slog.Logger, traces trace.T
 		kgo.RecordDeliveryTimeout(max(time.Second, cfg.OperationTimeout)),
 		kgo.ProducerBatchMaxBytesFn(func(topic string) int32 {
 			if topic == cfg.DLQTopic {
-				return cfg.DLQMaxBatchBytes
+				return 1 << 30
 			}
 			return 1_000_012
 		}),

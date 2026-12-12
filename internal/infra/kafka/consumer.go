@@ -80,6 +80,7 @@ func (b *Broker) consume(ctx, drainCtx context.Context, client *kgo.Client, reba
 	var rebalancing bool
 	var drainErr error
 	pollAfter := time.Now()
+	stopping := ctx.Done()
 
 	for ctx.Err() == nil || active > 0 {
 		if active == 0 {
@@ -97,13 +98,9 @@ func (b *Broker) consume(ctx, drainCtx context.Context, client *kgo.Client, reba
 		if ctx.Err() == nil && !rebalancing && active < maxPollRecords {
 			ready = time.After(time.Until(pollAfter))
 		}
-		stopping := ctx.Done()
-		if ctx.Err() != nil {
-			stopping = nil
-		}
-
 		select {
 		case <-stopping:
+			stopping = nil
 		case <-rebalance:
 			rebalancing = active > 0
 		case result := <-results:

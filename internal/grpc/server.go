@@ -44,7 +44,9 @@ type tripService struct {
 
 func NewServer(deps Deps) (*grpc.Server, *health.Server, error) {
 	const scope = "tripgo.grpc"
-	duration, err := deps.Metrics.Meter(scope).Float64Histogram("rpc.server.duration", metric.WithUnit("s"))
+	duration, err := deps.Metrics.Meter(scope).Float64Histogram("rpc.server.duration", metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
+	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create gRPC duration histogram: %w", err)
 	}
