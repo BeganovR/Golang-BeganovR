@@ -20,7 +20,7 @@ type tripUsecase interface {
 
 type positionUsecase interface {
 	Save(ctx context.Context, p trip.Position) (trip.Position, error)
-	List(ctx context.Context, id uuid.UUID) ([]trip.Position, error)
+	List(ctx context.Context, id uuid.UUID, filter trip.PositionFilter) ([]trip.Position, error)
 }
 
 type pinger interface {

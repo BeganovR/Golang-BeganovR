@@ -39,6 +39,21 @@ type purgerLifecycle struct {
 	positionsStopped chan struct{}
 }
 
+type testConsumer struct {
+	draining chan context.Context
+	closed   chan struct{}
+}
+
+func (c testConsumer) RunWithDrain(pollCtx, drainCtx context.Context) error {
+	<-pollCtx.Done()
+	c.draining <- drainCtx
+	return nil
+}
+
+func (c testConsumer) Close() {
+	close(c.closed)
+}
+
 func lifecycleContainer(t *testing.T, handler http.Handler, timeout time.Duration) (*Container, <-chan string, *purgerLifecycle, *sdkmetric.ManualReader) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -177,6 +192,8 @@ func TestRunDrainsRequestsBeforeStoppingDependencies(t *testing.T) {
 		t.Fatalf("create test pool: %v", err)
 	}
 	t.Cleanup(c.pool.Close)
+	consumer := testConsumer{draining: make(chan context.Context, 1), closed: make(chan struct{})}
+	c.broker = consumer
 	shutdownStarted := make(chan struct{})
 	c.server.RegisterOnShutdown(func() { close(shutdownStarted) })
 	stop, done := startContainer(t, c)
@@ -186,6 +203,9 @@ func TestRunDrainsRequestsBeforeStoppingDependencies(t *testing.T) {
 	waitResult(t, entered)
 	stop()
 	waitResult(t, shutdownStarted)
+	if ctx := waitResult(t, consumer.draining); ctx.Err() != nil {
+		t.Fatalf("consumer drain context canceled while HTTP is running: %v", ctx.Err())
+	}
 	if err := purgeContext.Err(); err != nil {
 		t.Fatalf("worker stopped while HTTP request was draining: %v", err)
 	}
@@ -207,6 +227,7 @@ func TestRunDrainsRequestsBeforeStoppingDependencies(t *testing.T) {
 	}
 	waitResult(t, keys.stopped)
 	waitResult(t, keys.positionsStopped)
+	waitResult(t, consumer.closed)
 	assertProvidersStopped(t, c, reader)
 	if conn, err := c.pool.Acquire(t.Context()); !errors.Is(err, puddle.ErrClosedPool) {
 		if conn != nil {

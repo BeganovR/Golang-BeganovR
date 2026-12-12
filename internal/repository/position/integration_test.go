@@ -73,13 +73,58 @@ func TestSaveAndListPositions(t *testing.T) {
 	if _, err := save(p); !errors.Is(err, trip.ErrTripCompleted) {
 		t.Fatalf("save after finish = %v, want completed", err)
 	}
-	got, err := positions.List(ctx, id)
+	got, err := positions.List(ctx, id, trip.PositionFilter{})
 	want := []trip.Position{second, third, first}
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("route = %+v, %v; want %+v", got, err, want)
 	}
+	filtered, err := positions.List(ctx, id, trip.PositionFilter{From: &second.RecordedAt, To: &second.RecordedAt, Limit: 1})
+	if err != nil || !slices.Equal(filtered, []trip.Position{second}) {
+		t.Fatalf("filtered route = %+v, %v; want only %+v", filtered, err, second)
+	}
+	filtered, err = positions.List(ctx, id, trip.PositionFilter{AfterPositionID: second.ID, Limit: 2})
+	if err != nil || !slices.Equal(filtered, []trip.Position{third, first}) {
+		t.Fatalf("route after cursor = %+v, %v; want %+v", filtered, err, []trip.Position{third, first})
+	}
+	nanosecondAfterSecond := second.RecordedAt.Add(time.Nanosecond)
+	filtered, err = positions.List(ctx, id, trip.PositionFilter{From: &nanosecondAfterSecond})
+	if err != nil || !slices.Equal(filtered, []trip.Position{first}) {
+		t.Fatalf("route after inclusive boundary = %+v, %v; want only %+v", filtered, err, first)
+	}
 	if err := trips.RecordPosition(ctx, uuid.New(), latest); !errors.Is(err, trip.ErrTripNotFound) {
 		t.Fatalf("save missing trip = %v, want not found", err)
+	}
+}
+
+func TestLegacyPositionTimes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool := testpostgres.NewPool(t)
+	trips, positions := triprepo.New(pool), position.New(pool)
+	id := createTrip(ctx, t, trips, time.Now())
+	legacy := time.Date(0, time.December, 31, 12, 0, 0, 0, time.UTC)
+	point := trip.Position{TripID: id, RecordedAt: legacy}
+	if err := trips.RecordPosition(ctx, id, legacy); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := positions.Add(ctx, point)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var earliest time.Time
+	requireLastPosition(ctx, t, trips, id, earliest)
+	want := saved
+	want.RecordedAt = earliest
+	got, err := positions.List(ctx, id, trip.PositionFilter{From: &earliest, To: &earliest})
+	if err != nil || !slices.Equal(got, []trip.Position{want}) {
+		t.Fatalf("legacy route = %+v, %v; want %+v", got, err, want)
+	}
+	var storedAt time.Time
+	if err := pool.QueryRow(ctx, "SELECT recorded_at FROM trip_positions WHERE id = $1", saved.ID).Scan(&storedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !storedAt.Equal(legacy) {
+		t.Fatalf("stored timestamp = %v; want %v", storedAt, legacy)
 	}
 }
 

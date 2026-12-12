@@ -77,7 +77,7 @@ func TestListPositionsRoute(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mock.EXPECT().List(gomock.Any(), id).Return(tc.input, nil)
+			mock.EXPECT().List(gomock.Any(), id, trip.PositionFilter{}).Return(tc.input, nil)
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 			if w.Code != http.StatusOK {
@@ -120,7 +120,7 @@ func TestPositionRouteProblems(t *testing.T) {
 			}
 			if tc.domainErr != nil {
 				if tc.method == http.MethodGet {
-					mock.EXPECT().List(gomock.Any(), id).Return(nil, tc.domainErr)
+					mock.EXPECT().List(gomock.Any(), id, trip.PositionFilter{}).Return(nil, tc.domainErr)
 				} else {
 					mock.EXPECT().Save(gomock.Any(), gomock.Any()).Return(trip.Position{}, tc.domainErr)
 				}

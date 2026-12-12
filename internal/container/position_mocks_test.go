@@ -65,3 +65,53 @@ func (mr *MockPositionWorkerMockRecorder) Start(arg0 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockPositionWorker)(nil).Start), arg0)
 }
+
+// MockcommandConsumer is a mock of commandConsumer interface.
+type MockcommandConsumer struct {
+	ctrl     *gomock.Controller
+	recorder *MockcommandConsumerMockRecorder
+	isgomock struct{}
+}
+
+// MockcommandConsumerMockRecorder is the mock recorder for MockcommandConsumer.
+type MockcommandConsumerMockRecorder struct {
+	mock *MockcommandConsumer
+}
+
+// NewMockcommandConsumer creates a new mock instance.
+func NewMockcommandConsumer(ctrl *gomock.Controller) *MockcommandConsumer {
+	mock := &MockcommandConsumer{ctrl: ctrl}
+	mock.recorder = &MockcommandConsumerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcommandConsumer) EXPECT() *MockcommandConsumerMockRecorder {
+	return m.recorder
+}
+
+// Close mocks base method.
+func (m *MockcommandConsumer) Close() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Close")
+}
+
+// Close indicates an expected call of Close.
+func (mr *MockcommandConsumerMockRecorder) Close() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockcommandConsumer)(nil).Close))
+}
+
+// RunWithDrain mocks base method.
+func (m *MockcommandConsumer) RunWithDrain(arg0, arg1 context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RunWithDrain", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RunWithDrain indicates an expected call of RunWithDrain.
+func (mr *MockcommandConsumerMockRecorder) RunWithDrain(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunWithDrain", reflect.TypeOf((*MockcommandConsumer)(nil).RunWithDrain), arg0, arg1)
+}

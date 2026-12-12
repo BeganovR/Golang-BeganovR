@@ -10,5 +10,5 @@ import (
 
 type usecase interface {
 	Save(context.Context, trip.Position) (trip.Position, error)
-	List(context.Context, uuid.UUID) ([]trip.Position, error)
+	List(context.Context, uuid.UUID, trip.PositionFilter) ([]trip.Position, error)
 }

@@ -2,170 +2,230 @@ package push_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/attribute"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 
 	"github.com/BeganovR/Golang-BeganovR/internal/gateway/push"
+	pushv1 "github.com/BeganovR/Golang-BeganovR/internal/generated/push/v1"
 )
+
+type pushServer struct {
+	pushv1.UnimplementedPushServiceServer
+	send func(context.Context, *pushv1.SendPushRequest) error
+}
+
+func (s *pushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	if err := s.send(ctx, req); err != nil {
+		return nil, err
+	}
+	return &pushv1.SendPushResponse{MessageId: "accepted"}, nil
+}
+
+func listen(t *testing.T, send func(context.Context, *pushv1.SendPushRequest) error) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, &pushServer{send: send})
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-done; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("serve: %v", err)
+		}
+	})
+	return listener.Addr().String()
+}
 
 func TestRequestPosition(t *testing.T) {
 	t.Parallel()
 	tripID, driverID := uuid.New(), uuid.New()
-	received := make(chan trace.SpanContext, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/prefix/api/v1/push" {
-			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+	type incoming struct {
+		addr string
+		id   uuid.UUID
+		span trace.SpanContext
+	}
+	received := make(chan incoming, 2)
+	addr := listen(t, func(ctx context.Context, req *pushv1.SendPushRequest) error {
+		id, err := uuid.Parse(req.GetRequestId())
+		if err != nil || id == uuid.Nil || req.GetRecipientId() != driverID.String() ||
+			req.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION ||
+			len(req.GetData()) != 1 || req.GetData()["trip_id"] != tripID.String() {
+			t.Errorf("unexpected Push request: %v", req)
 		}
-		if got := r.Header.Get("Content-Type"); got != "application/json" {
-			t.Errorf("Content-Type = %q", got)
+		md, _ := metadata.FromIncomingContext(ctx)
+		if len(md.Get("traceparent")) != 1 || strings.Join(md.Get("test-header"), ",") != "kept" {
+			t.Errorf("unexpected request metadata: %v", md)
 		}
-		var body struct {
-			RequestID   uuid.UUID         `json:"request_id"`
-			RecipientID uuid.UUID         `json:"recipient_id"`
-			Kind        string            `json:"kind"`
-			Data        map[string]string `json:"data"`
+		carrier := propagation.MapCarrier{}
+		for _, key := range (propagation.TraceContext{}).Fields() {
+			if values := md.Get(key); len(values) > 0 {
+				carrier.Set(key, values[0])
+			}
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Errorf("decode push: %v", err)
-		}
-		if body.RequestID == uuid.Nil || body.RecipientID != driverID || body.Kind != "REQUEST_POSITION" ||
-			len(body.Data) != 1 || body.Data["trip_id"] != tripID.String() {
-			t.Errorf("payload = %+v", body)
-		}
-		ctx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		received <- trace.SpanContextFromContext(ctx)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(server.Close)
+		parent := trace.SpanContextFromContext(propagation.TraceContext{}.Extract(ctx, carrier))
+		remote, _ := peer.FromContext(ctx)
+		received <- incoming{addr: remote.Addr.String(), id: id, span: parent}
+		return nil
+	})
 	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	traces := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	t.Cleanup(func() {
-		if err := provider.Shutdown(context.Background()); err != nil {
-			t.Errorf("shutdown provider: %v", err)
+		if err := traces.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown tracer: %v", err)
 		}
 	})
-	gateway, err := push.New(server.URL+"/prefix/", time.Second, provider)
+	gateway, err := push.New(addr, 3*time.Second, traces, metricnoop.NewMeterProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(gateway.CloseIdleConnections)
-	ctx, worker := provider.Tracer("test").Start(t.Context(), "worker")
+	closeGateway(t, gateway)
+	ctx, worker := traces.Tracer("test").Start(t.Context(), "worker")
 	defer worker.End()
-	if err := gateway.RequestPosition(ctx, tripID, driverID); err != nil {
-		t.Fatalf("RequestPosition() = %v", err)
+	ctx = metadata.AppendToOutgoingContext(ctx, "test-header", "kept", "traceparent", "stale")
+	for range 2 {
+		if err := gateway.RequestPosition(ctx, tripID, driverID); err != nil {
+			t.Fatalf("RequestPosition() = %v", err)
+		}
+	}
+	first, second := <-received, <-received
+	if first.addr != second.addr || first.id == second.id {
+		t.Fatalf("addresses = (%s, %s), request IDs = (%s, %s)", first.addr, second.addr, first.id, second.id)
 	}
 
 	spans := recorder.Ended()
-	if len(spans) != 1 {
-		t.Fatalf("got %d ended spans, want 1", len(spans))
+	if len(spans) != 2 {
+		t.Fatalf("got %d ended spans, want 2", len(spans))
 	}
-	span := spans[0]
-	if span.SpanKind() != trace.SpanKindClient || span.Parent().SpanID() != worker.SpanContext().SpanID() {
-		t.Fatalf("span kind %s, parent %s", span.SpanKind(), span.Parent().SpanID())
-	}
-	select {
-	case got := <-received:
-		want := span.SpanContext()
-		if got.TraceID() != want.TraceID() || got.SpanID() != want.SpanID() || !got.IsRemote() {
-			t.Fatalf("received trace context = %v, want %v", got, want)
+	for i, call := range []incoming{first, second} {
+		span := spans[i]
+		if span.SpanKind() != trace.SpanKindClient || span.Parent().SpanID() != worker.SpanContext().SpanID() {
+			t.Fatalf("span kind %s, parent %s", span.SpanKind(), span.Parent().SpanID())
 		}
-	default:
-		t.Fatal("server did not receive a trace context")
+		if want := span.SpanContext(); call.span.TraceID() != want.TraceID() || call.span.SpanID() != want.SpanID() || !call.span.IsRemote() {
+			t.Fatalf("received trace context = %v, want %v", call.span, want)
+		}
 	}
 }
 
-func TestHTTPFailure(t *testing.T) {
+func TestRequestStatusCodes(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusBadRequest, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+	const private = "private upstream details"
+	for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
 			t.Parallel()
-			var calls atomic.Int64
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				calls.Add(1)
-				w.Header().Set("Location", "/next")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte("private upstream details"))
-			}))
-			t.Cleanup(server.Close)
-			recorder := tracetest.NewSpanRecorder()
-			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			addr := listen(t, func(context.Context, *pushv1.SendPushRequest) error {
+				return status.Error(code, private)
+			})
+			reader := sdkmetric.NewManualReader()
+			meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 			t.Cleanup(func() {
-				if err := provider.Shutdown(context.Background()); err != nil {
-					t.Errorf("shutdown provider: %v", err)
+				if err := meters.Shutdown(context.Background()); err != nil {
+					t.Errorf("shutdown meter: %v", err)
 				}
 			})
-			gateway, err := push.New(server.URL, time.Second, provider)
+			gateway, err := push.New(addr, 3*time.Second, tracenoop.NewTracerProvider(), meters)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(gateway.CloseIdleConnections)
+			closeGateway(t, gateway)
 			err = gateway.RequestPosition(t.Context(), uuid.New(), uuid.New())
-			var failure *push.HTTPError
-			if !errors.As(err, &failure) || failure.StatusCode != status {
-				t.Fatalf("RequestPosition() = %v, want HTTP %d", err, status)
+			if status.Code(err) != code || strings.Contains(err.Error(), private) {
+				t.Fatalf("RequestPosition() = %v, want sanitized %s", err, code)
 			}
-			if calls.Load() != 1 {
-				t.Errorf("sent %d requests, want 1", calls.Load())
-			}
-			spans := recorder.Ended()
-			if len(spans) != 1 || spans[0].Status().Code != codes.Error {
-				t.Fatalf("failure spans = %v", spans)
-			}
-			if strings.Contains(err.Error(), "private upstream details") ||
-				strings.Contains(spans[0].Status().Description, "private upstream details") {
-				t.Fatal("upstream response body leaked")
-			}
+			checkDuration(t, reader, code)
 		})
 	}
 }
 
+func checkDuration(t *testing.T, reader *sdkmetric.ManualReader, code codes.Code) {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range data.ScopeMetrics {
+		for _, instrument := range scope.Metrics {
+			if instrument.Name != "rpc.client.duration" {
+				continue
+			}
+			histogram, ok := instrument.Data.(metricdata.Histogram[float64])
+			if !ok || instrument.Unit != "s" || len(histogram.DataPoints) != 1 || histogram.DataPoints[0].Count != 1 {
+				t.Fatalf("unexpected duration metric: %+v", instrument)
+			}
+			attrs := histogram.DataPoints[0].Attributes
+			gotCode, _ := attrs.Value(attribute.Key("rpc.grpc.status_code"))
+			gotMethod, _ := attrs.Value(attribute.Key("rpc.method"))
+			if gotCode.AsInt64() != int64(code) || gotMethod.AsString() != "SendPush" {
+				t.Fatalf("duration attributes = %v", attrs)
+			}
+			return
+		}
+	}
+	t.Fatal("rpc.client.duration was not recorded")
+}
+
 func TestRequestTimeout(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		<-r.Context().Done()
-	}))
-	t.Cleanup(server.Close)
-	gateway, err := push.New(server.URL, 100*time.Millisecond, noop.NewTracerProvider())
+	addr := listen(t, func(ctx context.Context, _ *pushv1.SendPushRequest) error {
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	})
+	gateway, err := push.New(addr, 100*time.Millisecond, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(gateway.CloseIdleConnections)
+	closeGateway(t, gateway)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	err = gateway.RequestPosition(ctx, uuid.New(), uuid.New())
-	var failure *push.TransportError
-	if !errors.As(err, &failure) || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-		t.Fatalf("RequestPosition() = %v, context = %v", err, ctx.Err())
+	if status.Code(err) != codes.DeadlineExceeded || ctx.Err() != nil {
+		t.Fatalf("RequestPosition() = %v, parent context = %v", err, ctx.Err())
 	}
 }
 
 func TestNewRejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
-	const private = "secret-from-push-url"
-	for _, endpoint := range []string{"", "localhost:8090", "ftp://localhost", "http://", "https://user:" + private + "@localhost", "http://localhost?key=" + private, "http://localhost#" + private, "://%" + private} {
-		_, err := push.New(endpoint, time.Second, noop.NewTracerProvider())
-		if err == nil || !strings.Contains(err.Error(), "PUSH_HTTP_URL") || strings.Contains(err.Error(), private) {
-			t.Errorf("unexpected URL validation result: %v", err)
+	const private = "secret-from-push-address"
+	for _, addr := range []string{"", "localhost", ":8090", "localhost:0", "localhost:65536", "http://localhost:8090", "user:" + private + "@localhost:8090"} {
+		_, err := push.New(addr, time.Second, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+		if err == nil || !strings.Contains(err.Error(), "PUSH_GRPC_ADDR") || strings.Contains(err.Error(), private) {
+			t.Errorf("unexpected address validation result: %v", err)
 		}
 	}
-	_, err := push.New("http://localhost", 0, noop.NewTracerProvider())
+	_, err := push.New("localhost:8090", 0, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
 	if err == nil || !strings.Contains(err.Error(), "PUSH_REQUEST_TIMEOUT") {
 		t.Errorf("unexpected timeout validation result: %v", err)
 	}
+}
+
+func closeGateway(t *testing.T, gateway *push.Gateway) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := gateway.Close(); err != nil {
+			t.Errorf("close push client: %v", err)
+		}
+	})
 }
