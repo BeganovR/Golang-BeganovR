@@ -59,6 +59,10 @@ linters:
               desc: домен не знает про телеметрию
             - pkg: github.com/BeganovR/Golang-BeganovR/api
               desc: домен не знает про API
+            - pkg: github.com/BeganovR/Golang-BeganovR/internal/generated
+              desc: домен не знает про protobuf
+            - pkg: google.golang.org/grpc
+              desc: домен не знает про транспорт
             - pkg: github.com/BeganovR/Golang-BeganovR/internal/infra
               desc: домен не знает про инфраструктуру
             - pkg: github.com/BeganovR/Golang-BeganovR/internal/repository
@@ -77,13 +81,19 @@ linters:
               desc: usecase не строит SQL
             - pkg: github.com/BeganovR/Golang-BeganovR/api
               desc: usecase не знает про API
+            - pkg: github.com/BeganovR/Golang-BeganovR/internal/generated
+              desc: usecase не знает про protobuf
+            - pkg: google.golang.org/grpc
+              desc: usecase не знает про транспорт
             - pkg: github.com/BeganovR/Golang-BeganovR/internal/infra
               desc: usecase получает инфраструктуру через интерфейсы
             - pkg: github.com/BeganovR/Golang-BeganovR/internal/repository
               desc: usecase получает хранилище через интерфейсы
-        http:
+        transport:
           files:
             - "**/internal/http/**"
+            - "**/internal/grpc/**"
+            - "**/internal/consumer/**"
             - "!**/*_test.go"
           deny:
             - pkg: github.com/BeganovR/Golang-BeganovR/internal/repository
