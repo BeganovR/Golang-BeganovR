@@ -19,6 +19,7 @@ import (
 	"github.com/BeganovR/Golang-BeganovR/internal/grpc/trip/watch"
 	httptransport "github.com/BeganovR/Golang-BeganovR/internal/http"
 	"github.com/BeganovR/Golang-BeganovR/internal/http/middleware"
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/cache"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/kafka"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/postgres"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/postgres/transaction"
@@ -46,6 +47,7 @@ type Container struct {
 	watch           *watch.Hub
 	broker          commandConsumer
 	events          *completionEvents
+	cache           *cache.Cache
 	pool            *pgxpool.Pool
 	purger          *keypurger.Purger
 	positions       positionWorker
@@ -68,7 +70,12 @@ func New(ctx context.Context, cfg config.Config, version string, logger *slog.Lo
 			err = errors.Join(err, c.close(cleanupCtx))
 		}
 	}()
-	c.push, err = push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, providers.Traces, providers.Metrics)
+	retry := cfg.RetryPolicy()
+	c.push, err = push.New(push.Config{
+		Addr: cfg.PushGRPCAddr, Timeout: cfg.PushRequestTimeout, Retry: retry, AttemptTimeout: cfg.PushAttemptTimeout,
+		Rate: cfg.PushRateRPS, Burst: cfg.PushRateBurst, BreakerFailures: cfg.PushBreakerFailures,
+		BreakerSuccesses: cfg.PushBreakerSuccesses, BreakerCooldown: cfg.PushBreakerCooldown,
+	}, providers.Traces, providers.Metrics)
 	if err != nil {
 		return nil, err
 	}
@@ -113,13 +120,17 @@ func New(ctx context.Context, cfg config.Config, version string, logger *slog.Lo
 		BatchSize:      cfg.PositionScanBatchSize,
 	}, trips, c.push, positionMetrics, providers.Traces, logger)
 	c.positions = positions
-	creator := create.New(txm, trips, histories, keys, cfg.IdempotencyKeyTTL, logger, metrics, time.Now)
-	getter := get.New(trips)
+	c.cache, err = cache.New(trips, cfg.CacheShards, cfg.CacheMaxEntries, cfg.CacheTTL, time.Now, providers.Metrics.Meter("tripgo/cache"))
+	if err != nil {
+		return nil, err
+	}
+	creator := create.New(txm, trips, histories, keys, cfg.IdempotencyKeyTTL, logger, metrics, time.Now, c.cache.Invalidate)
+	getter := get.New(c.cache)
 	commands := create.NewCommand(creator, commandrepo.New(c.pool))
 	broker, err := kafka.New(kafka.Config{
 		Brokers: cfg.BrokerBrokers, EventsTopic: cfg.TripEventsTopic, CommandsTopic: cfg.TripCommandsTopic,
-		DLQTopic: cfg.TripCommandsDLQTopic, Group: cfg.ConsumerGroup, OperationTimeout: cfg.BrokerTimeout,
-		DLQMaxBatchBytes: cfg.BrokerDLQMaxBatchBytes,
+		DLQTopic: cfg.TripCommandsDLQTopic, Group: cfg.ConsumerGroup, OperationTimeout: cfg.BrokerTimeout, AttemptTimeout: cfg.BrokerAttemptTimeout,
+		DLQMaxBatchBytes: cfg.BrokerDLQMaxBatchBytes, Retry: retry,
 	}, tripcommands.New(commands), logger, providers.Traces, providers.Metrics)
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka broker: %w", err)
@@ -128,10 +139,11 @@ func New(ctx context.Context, cfg config.Config, version string, logger *slog.Lo
 	c.watch = watch.New()
 	c.events = newCompletionEvents(broker, cfg.EventQueueSize)
 	activity := &tripActivity{
-		Usecase: positionusecase.New(txm, trips, positionrepo.New(c.pool), positions, positionMetrics, time.Now),
-		finish:  finish.New(txm, trips, histories, logger, metrics, time.Now),
-		watch:   c.watch,
-		events:  c.events,
+		Usecase:    positionusecase.New(txm, trips, positionrepo.New(c.pool), positions, positionMetrics, time.Now),
+		finish:     finish.New(txm, trips, histories, logger, metrics, time.Now),
+		watch:      c.watch,
+		events:     c.events,
+		invalidate: c.cache.Invalidate,
 	}
 	api, err := httptransport.NewServer(httptransport.Deps{
 		Create:       creator,

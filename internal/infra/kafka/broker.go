@@ -10,11 +10,14 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/resilience"
 )
 
 const DefaultDLQMaxBatchBytes = (1 << 20) + (4 << 10)
 
 type Config struct {
+	Retry            resilience.Policy
 	Brokers          []string
 	EventsTopic      string
 	CommandsTopic    string
@@ -22,6 +25,7 @@ type Config struct {
 	DLQMaxBatchBytes int32
 	Group            string
 	OperationTimeout time.Duration
+	AttemptTimeout   time.Duration
 }
 
 type Broker struct {
@@ -42,6 +46,10 @@ func New(cfg Config, handler commandHandler, logger *slog.Logger, traces trace.T
 	if err != nil {
 		return nil, err
 	}
+	cfg.Retry, err = cfg.Retry.WithMetrics(meters.Meter("tripgo/kafka"), "kafka")
+	if err != nil {
+		return nil, err
+	}
 	if cfg.DLQMaxBatchBytes == 0 {
 		cfg.DLQMaxBatchBytes = DefaultDLQMaxBatchBytes
 	}
@@ -50,9 +58,11 @@ func New(cfg Config, handler commandHandler, logger *slog.Logger, traces trace.T
 	}
 	producer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...),
 		kgo.RecordDeliveryTimeout(max(time.Second, cfg.OperationTimeout)),
+		kgo.RecordRetries(0),
+		kgo.AllowIdempotentProduceCancellation(),
 		kgo.ProducerBatchMaxBytesFn(func(topic string) int32 {
 			if topic == cfg.DLQTopic {
-				return 1 << 30
+				return cfg.DLQMaxBatchBytes
 			}
 			return 1_000_012
 		}),

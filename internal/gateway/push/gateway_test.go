@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -26,7 +28,12 @@ import (
 
 	"github.com/BeganovR/Golang-BeganovR/internal/gateway/push"
 	pushv1 "github.com/BeganovR/Golang-BeganovR/internal/generated/push/v1"
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/resilience"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 type pushServer struct {
 	pushv1.UnimplementedPushServiceServer
@@ -97,7 +104,7 @@ func TestRequestPosition(t *testing.T) {
 			t.Errorf("shutdown tracer: %v", err)
 		}
 	})
-	gateway, err := push.New(addr, 3*time.Second, traces, metricnoop.NewMeterProvider())
+	gateway, err := push.New(push.Config{Addr: addr, Timeout: 3 * time.Second}, traces, metricnoop.NewMeterProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +153,7 @@ func TestRequestStatusCodes(t *testing.T) {
 					t.Errorf("shutdown meter: %v", err)
 				}
 			})
-			gateway, err := push.New(addr, 3*time.Second, tracenoop.NewTracerProvider(), meters)
+			gateway, err := push.New(push.Config{Addr: addr, Timeout: 3 * time.Second}, tracenoop.NewTracerProvider(), meters)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -193,7 +200,7 @@ func TestRequestTimeout(t *testing.T) {
 		<-ctx.Done()
 		return status.FromContextError(ctx.Err()).Err()
 	})
-	gateway, err := push.New(addr, 100*time.Millisecond, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+	gateway, err := push.New(push.Config{Addr: addr, Timeout: 100 * time.Millisecond}, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,12 +217,12 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
 	const private = "secret-from-push-address"
 	for _, addr := range []string{"", "localhost", ":8090", "localhost:0", "localhost:65536", "http://localhost:8090", "user:" + private + "@localhost:8090"} {
-		_, err := push.New(addr, time.Second, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+		_, err := push.New(push.Config{Addr: addr, Timeout: time.Second}, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
 		if err == nil || !strings.Contains(err.Error(), "PUSH_GRPC_ADDR") || strings.Contains(err.Error(), private) {
 			t.Errorf("unexpected address validation result: %v", err)
 		}
 	}
-	_, err := push.New("localhost:8090", 0, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+	_, err := push.New(push.Config{Addr: "localhost:8090", Timeout: 0}, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
 	if err == nil || !strings.Contains(err.Error(), "PUSH_REQUEST_TIMEOUT") {
 		t.Errorf("unexpected timeout validation result: %v", err)
 	}
@@ -228,4 +235,138 @@ func closeGateway(t *testing.T, gateway *push.Gateway) {
 			t.Errorf("close push client: %v", err)
 		}
 	})
+}
+
+func TestRetryUsesSameRequestID(t *testing.T) {
+	var calls atomic.Int32
+	var first string
+	addr := listen(t, func(ctx context.Context, req *pushv1.SendPushRequest) error {
+		if calls.Add(1) == 1 {
+			first = req.GetRequestId()
+			if err := grpc.SetHeader(ctx, metadata.Pairs("retry-after", "0")); err != nil {
+				return err
+			}
+			return status.Error(codes.ResourceExhausted, "busy")
+		}
+		if req.GetRequestId() != first {
+			t.Error("request ID changed")
+		}
+		return nil
+	})
+	reader := sdkmetric.NewManualReader()
+	meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := meters.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	gateway, err := push.New(push.Config{Addr: addr, Timeout: time.Second, Retry: resilience.Policy{Attempts: 3, Initial: time.Second, Max: time.Second, Multiplier: 2}, AttemptTimeout: 500 * time.Millisecond, Rate: 1, Burst: 2}, tracenoop.NewTracerProvider(), meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeGateway(t, gateway)
+	if err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls=%d", calls.Load())
+	}
+	if err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("error=%v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatal("limited request reached the server")
+	}
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &data); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name == "tripgo.ratelimit.decisions" {
+				for _, p := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					op, _ := p.Attributes.Value(attribute.Key("operation"))
+					if op.AsString() != "push" {
+						t.Error(op)
+					}
+					result, _ := p.Attributes.Value(attribute.Key("result"))
+					got[result.AsString()] = p.Value
+				}
+			}
+		}
+	}
+	if got["allowed"] != 2 || got["throttled"] != 1 {
+		t.Fatalf("decisions=%v", got)
+	}
+}
+
+func TestBreakerDoesNotCountRejectedProbeAsSuccess(t *testing.T) {
+	var code atomic.Uint32
+	code.Store(uint32(codes.Unavailable))
+	addr := listen(t, func(context.Context, *pushv1.SendPushRequest) error {
+		return status.Error(codes.Code(code.Load()), "test")
+	})
+	reader := sdkmetric.NewManualReader()
+	meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := meters.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	gateway, err := push.New(push.Config{Addr: addr, Timeout: time.Second, BreakerFailures: 1, BreakerSuccesses: 1, BreakerCooldown: time.Nanosecond}, tracenoop.NewTracerProvider(), meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeGateway(t, gateway)
+	call := func() error { return gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()) }
+	if err := call(); status.Code(err) != codes.Unavailable {
+		t.Fatal(err)
+	}
+	code.Store(uint32(codes.InvalidArgument))
+	if err := call(); status.Code(err) != codes.InvalidArgument {
+		t.Fatal(err)
+	}
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name == "tripgo.circuitbreaker.state" {
+				for _, p := range m.Data.(metricdata.Gauge[int64]).DataPoints {
+					state, _ := p.Attributes.Value(attribute.Key("state"))
+					if state.AsString() == "half-open" && p.Value == 1 {
+						return
+					}
+				}
+			}
+		}
+	}
+	t.Fatal("rejected probe changed breaker state")
+}
+
+func TestOpeningBreakerStopsRetry(t *testing.T) {
+	var calls atomic.Int32
+	addr := listen(t, func(context.Context, *pushv1.SendPushRequest) error {
+		calls.Add(1)
+		return status.Error(codes.Unavailable, "down")
+	})
+	gateway, err := push.New(push.Config{
+		Addr: addr, Timeout: time.Second,
+		Retry:           resilience.Policy{Attempts: 3, Initial: 2 * time.Second, Max: 2 * time.Second, Multiplier: 2, Jitter: 0.2},
+		BreakerFailures: 1, BreakerSuccesses: 1, BreakerCooldown: 5 * time.Second,
+	}, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeGateway(t, gateway)
+	for range 2 {
+		if err := gateway.RequestPosition(t.Context(), uuid.New(), uuid.New()); status.Code(err) != codes.Unavailable {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d", calls.Load())
+	}
 }

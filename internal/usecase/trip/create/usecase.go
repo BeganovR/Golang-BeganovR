@@ -21,14 +21,15 @@ type Usecase struct {
 	logger         *slog.Logger
 	metrics        metrics
 	now            func() time.Time
+	onCreated      func(context.Context, uuid.UUID)
 }
 
 func New(txm txManager, trips tripRepository, history historyRepository, keys idempotencyRepository,
-	idempotencyTTL time.Duration, logger *slog.Logger, metrics metrics, now func() time.Time,
+	idempotencyTTL time.Duration, logger *slog.Logger, metrics metrics, now func() time.Time, onCreated func(context.Context, uuid.UUID),
 ) *Usecase {
 	return &Usecase{
 		txm: txm, trips: trips, history: history, keys: keys,
-		idempotencyTTL: idempotencyTTL, logger: logger, metrics: metrics, now: now,
+		idempotencyTTL: idempotencyTTL, logger: logger, metrics: metrics, now: now, onCreated: onCreated,
 	}
 }
 
@@ -91,6 +92,9 @@ func (u *Usecase) save(ctx context.Context, input trip.Trip) error {
 }
 
 func (u *Usecase) reportCreated(ctx context.Context, id uuid.UUID) {
+	if u.onCreated != nil {
+		u.onCreated(ctx, id)
+	}
 	u.metrics.TripCreated(ctx)
 	u.logger.InfoContext(ctx, "trip created", "trip_id", id)
 }

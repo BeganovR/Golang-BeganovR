@@ -25,6 +25,11 @@ func (c *Container) Run(ctx context.Context) error {
 		defer close(purgerDone)
 		c.purger.Run(workerCtx)
 	}()
+	var cacheDone chan struct{}
+	if c.cache != nil {
+		cacheDone = make(chan struct{})
+		go func() { defer close(cacheDone); c.cache.Run(workerCtx) }()
+	}
 	brokerDone := c.runBroker(pollCtx, drainCtx)
 	var eventsDone chan struct{}
 	if c.events != nil {
@@ -62,6 +67,9 @@ func (c *Container) Run(ctx context.Context) error {
 		err = errors.Join(err, shutdownCtx.Err())
 	}
 	stopWorkers()
+	if cacheDone != nil {
+		err = errors.Join(err, wait(shutdownCtx, cacheDone))
+	}
 	if c.events != nil {
 		c.events.close()
 	}

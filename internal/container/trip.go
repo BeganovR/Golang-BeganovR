@@ -17,10 +17,11 @@ type tripFinisher interface {
 
 type tripActivity struct {
 	*positions.Usecase
-	finish tripFinisher
-	watch  *watch.Hub
-	events *completionEvents
-	locks  tripLocks
+	finish     tripFinisher
+	watch      *watch.Hub
+	events     *completionEvents
+	locks      tripLocks
+	invalidate func(context.Context, uuid.UUID)
 }
 
 func (a *tripActivity) Save(ctx context.Context, position trip.Position) (trip.Position, error) {
@@ -31,6 +32,9 @@ func (a *tripActivity) Save(ctx context.Context, position trip.Position) (trip.P
 	defer unlock()
 	saved, err := a.Usecase.Save(ctx, position)
 	if err == nil {
+		if a.invalidate != nil {
+			a.invalidate(ctx, position.TripID)
+		}
 		a.watch.Publish(saved)
 	}
 	return saved, err
@@ -52,6 +56,9 @@ func (a *tripActivity) complete(ctx context.Context, id uuid.UUID) (trip.Trip, e
 	defer unlock()
 	completed, err := a.finish.Execute(ctx, id)
 	if err == nil {
+		if a.invalidate != nil {
+			a.invalidate(ctx, id)
+		}
 		a.watch.Finish(id)
 	}
 	return completed, err

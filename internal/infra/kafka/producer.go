@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -15,6 +19,7 @@ import (
 
 	"github.com/BeganovR/Golang-BeganovR/internal/consumer/tripcommands"
 	"github.com/BeganovR/Golang-BeganovR/internal/domain/trip"
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/resilience"
 )
 
 const (
@@ -104,13 +109,32 @@ func (b *Broker) publish(ctx context.Context, record *kgo.Record) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ack := make(chan error, 1)
-	b.producer.Produce(ctx, record, func(_ *kgo.Record, err error) { ack <- err })
-	select {
-	case err = <-ack:
-	case <-ctx.Done():
-		err = fmt.Errorf("broker acknowledgement not observed: %w", ctx.Err())
-	}
+	err = b.cfg.Retry.Do(ctx, func() error {
+		attemptTimeout := b.cfg.AttemptTimeout
+		if attemptTimeout <= 0 {
+			attemptTimeout = b.cfg.OperationTimeout
+			if b.cfg.Retry.Attempts > 1 {
+				attemptTimeout = min(attemptTimeout, time.Second)
+			}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		defer cancel()
+		copyRecord := *record
+		ack := make(chan error, 1)
+		b.producer.Produce(attemptCtx, &copyRecord, func(_ *kgo.Record, err error) { ack <- err })
+		select {
+		case err := <-ack:
+			return err
+		case <-attemptCtx.Done():
+			return fmt.Errorf("broker acknowledgement not observed: %w", attemptCtx.Err())
+		}
+	}, func(err error) (bool, time.Duration) {
+		var networkErr net.Error
+		return kerr.IsRetriable(err) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, kgo.ErrRecordTimeout) || errors.Is(err, kgo.ErrRecordRetries) ||
+			errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+			errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (errors.As(err, &networkErr) && networkErr.Timeout()), resilience.UseBackoff
+	})
 	if err != nil {
 		return fmt.Errorf("publish to %s: %w", topic, err)
 	}

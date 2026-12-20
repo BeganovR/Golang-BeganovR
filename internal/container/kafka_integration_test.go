@@ -23,22 +23,31 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/BeganovR/Golang-BeganovR/internal/consumer/tripcommands"
 	"github.com/BeganovR/Golang-BeganovR/internal/domain/trip"
+	"github.com/BeganovR/Golang-BeganovR/internal/grpc/trip/watch"
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/cache"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/kafka"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/postgres"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/postgres/transaction"
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/resilience"
 	"github.com/BeganovR/Golang-BeganovR/internal/infra/telemetry"
 	commandrepo "github.com/BeganovR/Golang-BeganovR/internal/repository/command"
 	"github.com/BeganovR/Golang-BeganovR/internal/repository/history"
 	"github.com/BeganovR/Golang-BeganovR/internal/repository/idempotency"
+	positionrepo "github.com/BeganovR/Golang-BeganovR/internal/repository/position"
 	triprepo "github.com/BeganovR/Golang-BeganovR/internal/repository/trip"
 	testdb "github.com/BeganovR/Golang-BeganovR/internal/testutil/postgres"
 	"github.com/BeganovR/Golang-BeganovR/internal/usecase/trip/create"
+	positionusecase "github.com/BeganovR/Golang-BeganovR/internal/usecase/trip/positions"
+	workerpositions "github.com/BeganovR/Golang-BeganovR/internal/worker/positions"
 )
 
 func TestKafkaCommands(t *testing.T) {
@@ -106,7 +115,7 @@ func TestKafkaCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	txm := transaction.New(tracedPool, logger, time.Second)
-	creator := create.New(txm, trips, history.New(tracedPool), idempotency.New(tracedPool), time.Hour, logger, metrics, time.Now)
+	creator := create.New(txm, trips, history.New(tracedPool), idempotency.New(tracedPool), time.Hour, logger, metrics, time.Now, nil)
 	commands := create.NewCommand(creator, commandrepo.New(tracedPool))
 	firstID, firstDriver := uuid.New(), uuid.New()
 	started, release := make(chan struct{}), make(chan struct{})
@@ -350,4 +359,130 @@ func hasAttribute(attributes []attribute.KeyValue, key attribute.Key, value stri
 		}
 	}
 	return false
+}
+
+func TestKafkaPublishRetry(t *testing.T) {
+	brokers := os.Getenv("BROKER_BROKERS")
+	if brokers == "" {
+		t.Fatal("set BROKER_BROKERS to run Kafka integration tests")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	topic := "tripgo.test.retry." + uuid.NewString()
+	client, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	admin := kadm.NewClient(client)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		deleted, err := admin.DeleteTopics(ctx, topic)
+		if err := errors.Join(err, deleted.Error()); err != nil {
+			t.Error(err)
+		}
+	})
+	reader := sdkmetric.NewManualReader()
+	meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := meters.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg := kafka.Config{Brokers: strings.Split(brokers, ","), EventsTopic: topic, OperationTimeout: 15 * time.Second, Retry: resilience.Policy{Attempts: 10, Initial: 100 * time.Millisecond, Max: time.Second, Multiplier: 2}}
+	broker, err := kafka.New(cfg, nil, slog.New(slog.DiscardHandler), tracenoop.NewTracerProvider(), meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(broker.Close)
+	done := make(chan error, 1)
+	now := time.Now()
+	go func() {
+		done <- broker.PublishCompleted(ctx, trip.Trip{ID: uuid.New(), StartedAt: now, FinishedAt: &now})
+	}()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var data metricdata.ResourceMetrics
+		if err := reader.Collect(ctx, &data); err != nil {
+			t.Fatal(err)
+		}
+		retried := false
+		for _, scope := range data.ScopeMetrics {
+			for _, m := range scope.Metrics {
+				if m.Name == "tripgo.retry.attempts" {
+					for _, p := range m.Data.(metricdata.Sum[int64]).DataPoints {
+						outcome, _ := p.Attributes.Value(attribute.Key("outcome"))
+						if outcome.AsString() == "retry" && p.Value > 0 {
+							retried = true
+						}
+					}
+				}
+			}
+		}
+		if retried {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("publish ended before retry: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	created, err := admin.CreateTopics(ctx, 1, 1, nil, topic)
+	if err := errors.Join(err, created.Error()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if got := topicRecords(t, ctx, cfg, topic, 1); len(got) != 1 {
+		t.Fatalf("records=%d", len(got))
+	}
+}
+
+func TestCacheInvalidationAfterPosition(t *testing.T) {
+	pool := testdb.NewPool(t)
+	trips := triprepo.New(pool)
+	logger := slog.New(slog.DiscardHandler)
+	meters := metricnoop.NewMeterProvider()
+	traces := tracenoop.NewTracerProvider()
+	metrics, err := telemetry.NewPositions(meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := cache.New(trips, 1, 10, time.Minute, time.Now, meters.Meter("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller := workerpositions.New(workerpositions.Config{}, trips, nil, metrics, traces, logger)
+	activity := tripActivity{
+		Usecase:    positionusecase.New(transaction.New(pool, logger, time.Second), trips, positionrepo.New(pool), poller, metrics, time.Now),
+		watch:      watch.New(),
+		invalidate: cached.Invalidate,
+	}
+	input := trip.Trip{ID: uuid.New(), UserID: uuid.New(), DriverID: uuid.New(), Status: trip.TripStatusActive, StartedAt: trip.Now()}
+	if err := trips.Create(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+	before, err := cached.GetByID(t.Context(), input.ID)
+	if err != nil || before.LastPositionAt != nil {
+		t.Fatalf("before = %v, error = %v", before, err)
+	}
+	saved, err := activity.Save(t.Context(), trip.Position{TripID: input.ID, RecordedAt: trip.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := cached.GetByID(t.Context(), input.ID)
+	if err != nil || after.LastPositionAt == nil || !after.LastPositionAt.Equal(saved.RecordedAt) {
+		t.Fatalf("after = %v, error = %v", after, err)
+	}
 }

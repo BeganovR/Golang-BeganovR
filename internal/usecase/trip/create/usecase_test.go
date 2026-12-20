@@ -50,7 +50,7 @@ func newFixture(t *testing.T) *fixture {
 		now: time.Date(2026, time.November, 10, 12, 34, 56, 123456000, time.UTC),
 	}
 	f.usecase = create.New(f.txm, f.trips, f.history, f.keys, time.Hour,
-		slog.New(slog.NewJSONHandler(&f.logs, nil)), f.metrics, func() time.Time { return f.now })
+		slog.New(slog.NewJSONHandler(&f.logs, nil)), f.metrics, func() time.Time { return f.now }, nil)
 	return f
 }
 

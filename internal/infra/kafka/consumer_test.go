@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,6 +20,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/BeganovR/Golang-BeganovR/internal/consumer/tripcommands"
+	"github.com/BeganovR/Golang-BeganovR/internal/infra/resilience"
 )
 
 const commandsTopic = "trip.commands.v1"
@@ -166,4 +168,50 @@ func TestPartitionRetriesDLQWithoutHandlingCommandAgain(t *testing.T) {
 	if second.err != nil {
 		t.Fatal(second.err)
 	}
+}
+
+func TestPublishRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		producer := NewMockRecordProducer(ctrl)
+		b := mockBroker(t, nil, producer, tracenoop.NewTracerProvider())
+		b.cfg.Retry = resilience.Policy{Attempts: 3, Initial: time.Millisecond, Max: time.Second, Multiplier: 2}
+		original := commandRecord(0, "event")
+		original.Topic = b.cfg.EventsTopic
+		for _, failure := range []error{kerr.RequestTimedOut, kgo.ErrRecordRetries, nil} {
+			producer.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).Do(func(_ context.Context, r *kgo.Record, ack func(*kgo.Record, error)) {
+				if string(r.Value) != string(original.Value) || string(r.Key) != string(original.Key) {
+					t.Error("record changed")
+				}
+				ack(r, failure)
+			})
+		}
+		if err := b.publish(t.Context(), original); err != nil {
+			t.Fatal(err)
+		}
+		producer.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).Do(func(_ context.Context, r *kgo.Record, ack func(*kgo.Record, error)) { ack(r, kerr.MessageTooLarge) })
+		if err := b.publish(t.Context(), original); !errors.Is(err, kerr.MessageTooLarge) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPublishRetriesMissingAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		producer := NewMockRecordProducer(gomock.NewController(t))
+		b := mockBroker(t, nil, producer, tracenoop.NewTracerProvider())
+		b.cfg.AttemptTimeout = 100 * time.Millisecond
+		b.cfg.Retry = resilience.Policy{Attempts: 2, Initial: time.Millisecond, Max: time.Second, Multiplier: 2}
+		gomock.InOrder(
+			producer.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()),
+			producer.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).Do(func(_ context.Context, r *kgo.Record, ack func(*kgo.Record, error)) { ack(r, nil) }),
+		)
+		start := time.Now()
+		if err := b.publish(t.Context(), &kgo.Record{Topic: b.cfg.EventsTopic}); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 101*time.Millisecond {
+			t.Fatalf("elapsed = %s", elapsed)
+		}
+	})
 }
